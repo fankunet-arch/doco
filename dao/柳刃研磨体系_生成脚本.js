@@ -52,7 +52,7 @@ const TERMS = [
   ["中仕上砥", "中精磨砥石"], ["本刃付け", "本开刃"], ["刃付け師", "开刃研磨师"],
   ["刃こぼれ", "崩刃 / 缺口"], ["引き切り", "拉切"], ["白紙一号", "白纸一号"],
   ["白紙二号", "白纸二号"], ["青紙二号", "青纸二号"], ["銀紙三号", "银三"],
-  ["しのぎ筋", "镐线"], ["刃付け", "开刃几何"], ["裏押し", "背面平磨"],
+  ["凸切刃", "凸起的主刃面"], ["しのぎ筋", "镐线"], ["刃付け", "开刃几何"], ["裏押し", "背面平磨"],
   ["裏すき", "背面凹槽"], ["面直し", "砥石整平"], ["研ぎ汁", "研磨泥"],
   ["研ぎ師", "磨刀师"], ["霞研ぎ", "霞面研磨"], ["和包丁", "日式厨刀"],
   ["洋包丁", "西式厨刀"], ["共ズリ", "两石互磨"], ["仕上げ", "精磨"],
@@ -63,59 +63,46 @@ const TERMS = [
   ["地金", "软铁 / 软钢"], ["境目", "钢与地金的结合线"], ["本焼", "本烧"],
   ["刃文", "淬火纹"], ["鏡面", "镜面"], ["白紙", "白纸钢"], ["青紙", "青纸钢"],
   ["銀三", "银三"], ["アゴ", "刀根"], ["研ぎ", "研磨"], ["鋼", "刃钢"],
-  ["峰", "刀背"], ["霞", "霞面"],
+  ["峰", "刀背"],
 ].sort((a, b) => b[0].length - a[0].length);
 
-// A parenthetical that is just a reading/gloss we should normalize away.
-const GLOSSY = /^[^）]*$/;
-function isGlossParen(inner, gloss) {
-  if (inner === gloss) return true;
-  // reading forms like 「きりは / Kiriba，主刃面」 or 「背面平磨/背押」
-  return /[぀-ヿ]\s*\/|\/\s*[A-Za-z]|[A-Za-z]{3,}，/.test(inner)
-      || inner.replace(/\s/g, "") === gloss.replace(/\s/g, "");
-}
+// Only a parenthetical containing kana is treated as a reading to normalize
+// away (e.g.「切刃（きりは / Kiriba，主刃面）」→「切刃（主刃面）」). Anything
+// else written after a term is the author's own text and is never touched.
+const HAS_KANA = /[\u3040-\u30ff]/;
 
+// Single left-to-right pass, longest term first at each position. Doing it this
+// way (rather than term-by-term with protected ranges) is what keeps 白紙一号
+// from being re-matched as 白紙 + 一号, and keeps terms inside an existing
+// （…） from being glossed at all.
 function annotate(text, seen) {
   if (typeof text !== "string" || !text) return text;
-  let s = text;
-  const prot = []; // protected [start,end) ranges (already-processed spans)
-  const overlaps = (a, b) => prot.some(([x, y]) => a < y && x < b);
-  for (const [term, gloss] of TERMS) {
-    let i = 0;
-    while ((i = s.indexOf(term, i)) !== -1) {
-      const end = i + term.length;
-      if (overlaps(i, end)) { i = end; continue; }
-      // is it already followed by a parenthetical?
-      let tail = 0, inner = null;
-      if (s[end] === "（") {
-        const close = s.indexOf("）", end);
-        if (close !== -1) { inner = s.slice(end + 1, close); tail = close - end + 1; }
-      }
-      // A term sitting inside an existing （…） takes 〔…〕 for its gloss, which
-      // is the correct Chinese nesting bracket — 「（… 裏押し〔背面平磨〕 …）」
-      // rather than a malformed 「（… 裏押し（背面平磨） …）」.
-      let depth = 0;
-      for (let k = 0; k < i; k++) {
-        if (s[k] === "（") depth++; else if (s[k] === "）") depth--;
-      }
-      const ob = depth > 0 ? "〔" : "（", cb = depth > 0 ? "〕" : "）";
-      const first = !seen.has(term);
-      let repl;
-      if (first) { repl = term + ob + gloss + cb; seen.add(term); }
-      else if (inner !== null && isGlossParen(inner, gloss)) repl = term;
-      else { i = end; continue; }
-      const cut = (inner !== null && (first || isGlossParen(inner, gloss))) ? tail : 0;
-      s = s.slice(0, i) + repl + s.slice(end + cut);
-      const newEnd = i + repl.length;
-      prot.push([i, newEnd]);
-      for (let k = 0; k < prot.length - 1; k++) {
-        const d = repl.length - (term.length + cut);
-        if (prot[k][0] > i) { prot[k][0] += d; prot[k][1] += d; }
-      }
-      i = newEnd;
+  let out = "", i = 0, depth = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    let hit = null;
+    if (depth === 0) {
+      for (const t of TERMS) if (text.startsWith(t[0], i)) { hit = t; break; }
     }
+    if (!hit) {
+      if (ch === "（") depth++; else if (ch === "）") depth = Math.max(0, depth - 1);
+      out += ch; i++; continue;
+    }
+    const [term, gloss] = hit;
+    let j = i + term.length, inner = null, tail = 0;
+    if (text[j] === "（") {
+      const close = text.indexOf("）", j);
+      if (close !== -1) { inner = text.slice(j + 1, close); tail = close - j + 1; }
+    }
+    if (inner !== null && !HAS_KANA.test(inner)) {
+      out += term + text.slice(j, j + tail);   // author's own parenthetical: keep
+      seen.add(term); i = j + tail; continue;
+    }
+    if (!seen.has(term)) { out += term + "（" + gloss + "）"; seen.add(term); }
+    else out += term;                          // repeat in block: drop the reading
+    i = j + tail;
   }
-  return s;
+  return out;
 }
 
 // Normalize any of: string | TextRun | [text,opts] pair | array of the above
@@ -266,7 +253,7 @@ function figure(file, caption, maxWcm = 17, maxHcm = 21.5) {
   // full zoom, but ~3.5x smaller, keeping the whole document under 6 MB.
   const jpg = path.join(__dirname, "jpg", file.replace(/\.png$/, ".jpg"));
   const kids = [new Paragraph({
-    alignment: AlignmentType.CENTER, spacing: { before: 140, after: 60 },
+    alignment: AlignmentType.CENTER, spacing: { before: 140, after: 60 }, keepNext: true,
     children: [new ImageRun({ type: "jpg", data: fs.readFileSync(jpg),
       transformation: { width: Math.round(w * PX), height: Math.round(h * PX) } })],
   })];
@@ -285,7 +272,7 @@ function imgFig(file, caption, maxWcm, maxHcm, px, py) {
   let w = maxWcm, h = (py / px) * maxWcm;
   if (h > maxHcm) { h = maxHcm; w = (px / py) * maxHcm; }
   const kids = [new Paragraph({
-    alignment: AlignmentType.CENTER, spacing: { before: 130, after: 50 },
+    alignment: AlignmentType.CENTER, spacing: { before: 130, after: 50 }, keepNext: true,
     children: [new ImageRun({ type: file.endsWith(".png") ? "png" : "jpg",
       data: fs.readFileSync(file),
       transformation: { width: Math.round(w * PX), height: Math.round(h * PX) } })],
@@ -396,7 +383,7 @@ A(H2("四、图版说明"));
 A(P("dao/ 目录提供了 11 张配图。它们的分辨率并不低（多为 1536×1024），但信息密度极高 —— 一张图往往塞进 6～9 个独立面板。整张图放在 A4 版心上时，面板内的正文只有约 5～6 pt，纸面阅读非常吃力。因此本文档对配图做了三件事："));
 A(numItem([[["总览 + 分解。", { bold: true }], ["每张原图先以「（总览）」整幅呈现，用作定位地图；随后拆成分解图逐一放大。分解边界不是目测的，而是用一个「低方差行 / 列」检测程序找出面板之间的真实分隔带 —— 早期目测版本曾把 S25、S27、S28、S30 的若干面板从中间切断。", {}]]]));
 A(numItem([[["10 张原图共拆出 75 张分解图。", { bold: true }], ["每张分解图按其像素宽度定尺寸，使图内文字稳定落在约 42 px/cm，相当于整幅呈现（约 90 px/cm）的 ", {}], ["2 倍放大", { bold: true }], ["，正文字号约 11～12 pt，纸面可直接阅读。", {}]]]));
-A(numItem([[["补绘 5 张说明图。", { bold: true }], ["第 6、7、8、9、12 章在原始素材中完全没有配图，而它们恰好是全课最不可逆（裏押し）、最容易误解（カエリ 的双重身份）、最反直觉（修低点要磨周围）的部分。这 5 张为本文档绘制，图注中标注「本图为本文档绘制」以便与原始素材区分。", {}]]]));
+A(numItem([[["补绘 5 组、共 10 幅说明图。", { bold: true }], ["第 6、7、8、9、12 章在原始素材中完全没有配图，而它们恰好是全课最不可逆（裏押し）、最容易误解（カエリ 的双重身份）、最反直觉（修低点要磨周围）的部分。这 5 组为本文档绘制，每组拆为 a / b 两幅以保证图内文字不小于约 9 pt；图注均标注「本图为本文档绘制」，以便与原始素材区分。", {}]]]));
 A(bullet([[["S29.png 未被采用。", { bold: true, color: RED }], ["该图第 3 节存在一条镜像倒置的乱码文字带，第 5 节标题误作「姐度控制参考」（应为「角度」），属于原图生成缺陷。其内容与 S28.png、S30.png 完全重叠，故以后两图替代。详见附录 C。", {}]]]));
 A(bullet("此外，各图的关键判读内容仍然同步转写为正文表格 —— 即使完全不看图，文档本身也是完整可用的。"));
 
@@ -661,7 +648,7 @@ A(box(null, [[["记号笔法的价值在于：低点本身接触不到砥石，�
 
 A(H2("5.3 变体用法"));
 A(bullet("判断切刃弧形性质（第 10.4 节）：整个切刃涂黑，轻磨 3–5 下，据磨痕分布区分「正常微凸」与「局部凹陷」。"));
-A(bullet("诊断 #3000 是否磨到刃先（第 10.3 节）：只涂刃先附近的切刃区域，在 #3000 上以现有角度磨 2–3 下，看 C 区是否掉色。"));
+A(bullet("诊断 #3000 是否磨到刃先（刃口）—— 见第 10.3 节：只涂刃先附近的切刃区域，在 #3000 上以现有角度磨 2–3 下，看 C 区是否掉色。"));
 A(bullet("练习蛤刃微抬（第 3.3、4.6 节）：先正常贴面磨几下看接触区，再轻微改变压力 / 角度磨刃先，观察磨痕是否形成从镐线附近 → 切刃中部 → 刃先的自然过渡。"));
 
 // =====================================================================
@@ -701,7 +688,8 @@ A(H2("6.5 频率：不是「正面 30 下、背面 30 下」"));
 A(P("柳刃与双刃刀不同，不能机械地理解成「正 1 下 → 背 1 下 × 20」。实际思路更接近："));
 A(box(null, [[["正面完成精磨　→　背面 0° 轻触处理毛刺　→　检查　→　必要时重复极少次数", { bold: true, size: 22, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 A(P("尤其进入细砥阶段以后，裏押し 的动作应该非常克制。"));
-A(diagram("fig6-1", "图 6-1　背面结构与「裏押し」的失控链条 —— 裏押し带的宽度，就是判断背面有没有被磨过头的唯一指标（本图为本文档绘制）"));
+A(diagram("fig6-1a", "图 6-1a　背面结构：裏押し 带的宽度，就是判断背面有没有被磨过头的唯一指标（本图为本文档绘制）"));
+A(diagram("fig6-1b", "图 6-1b　裏押し 的失控链条与三条铁律（本图为本文档绘制）"));
 
 A(H2("6.6 最容易犯的错误"));
 A(RP([[...NG], ["发现还有一点毛刺 → 背面再磨 20 下 → 还不放心，再磨 20 下。", { bold: true, color: RED }]]));
@@ -725,7 +713,8 @@ A(T([2000, 2500, 5130],
   ]));
 A(RP([[...NG], ["「毛刺越大越好」是错误的。", { bold: true, color: RED }], ["貝印只要求整条刃线形成能够确认的细小返刃；磨出巨大毛刺通常只意味着你多磨掉了钢材。", {}]]));
 
-A(diagram("fig7-1", "图 7-1　カエリ 的全周期：#1000 必须出现 → 精磨阶段越来越小 → 最终必须归零（本图为本文档绘制）"));
+A(diagram("fig7-1a", "图 7-1a　カエリ 的全周期：#1000 必须出现 → 精磨阶段越来越小 → 最终必须归零（本图为本文档绘制）"));
+A(diagram("fig7-1b", "图 7-1b　留着毛刺为什么是「虚假锋利」，以及怎么摸返刃（本图为本文档绘制）"));
 A(H2("7.3 怎么摸 カエリ"));
 A(numItem("手指从刀背方向，向刃口方向轻轻滑。"));
 A(numItem("到刃口时，如果感觉到非常细微的「挂手 / 小台阶」，就是 カエリ。"));
@@ -820,7 +809,8 @@ A(box("最省钱的正确做法（针对 #5000 / #8000 级仕上砥）", [
   [[...WARN], ["前提：拿来修 #5000 的那块 #1000/#2000 本身必须是平的，否则你是在拿一个弯曲基准去修另一块砥石。", { bold: true }]],
 ]));
 
-A(diagram("fig8-1", "图 8-1　面直し（砥石整平）：凹砥石会把自己的曲率复制到刀上，铅笔井字格法与修正番手的配对（本图为本文档绘制）"));
+A(diagram("fig8-1a", "图 8-1a　凹砥石会把自己的曲率复制到刀上；铅笔井字格法（本图为本文档绘制）"));
+A(diagram("fig8-1b", "图 8-1b　裏押し 前的前提，与修正番手的配对（本图为本文档绘制）"));
 A(H3("整平频率与使用习惯"));
 A(bullet("不要等到肉眼看到「大坑」。形成「经常检查、小幅整平」的习惯，比「用十几次 → 凹得很严重 → 一次磨掉很多」合理。"));
 A(bullet([[["准备做 裏押し 前，优先级最高的一件事就是：先确认砥石是平的。", { bold: true }]]]));
@@ -857,7 +847,7 @@ A(H2("9.1 七步流程"));
 A(T([900, 1900, 3400, 3430],
   ["STEP", "动作", "要点", "完成标志 / 常见错误"],
   [
-    ["1", "检查", "看四件事：刃先（有无崩口、卷刃）、切先（形状是否正常）、刃線（有无局部凹陷）、裏すき（是否完整）", "没有结构性问题就不要碰粗砥"],
+    ["1", "检查", "看四件事：刃先（刃口）有无崩口、卷刃；切先（刀尖）形状是否正常；刃線（刃线）有无局部凹陷；裏すき（背面凹槽）是否完整", "没有结构性问题就不要碰粗砥"],
     ["2", "面直し（砥石整平）", "尤其准备做 裏押し 时，先确认砥石平（铅笔井字格法）", "铅笔线均匀消失"],
     ["3", "#1000 建立刃口", "正面朝下，切刃贴住砥石原有角度；分段研磨 アゴ → 中段 → 前段 → 切先；手指跟着研磨位置移动；中等压力", "整条刃先出现连续、细小的 カエリ。哪段没有就补哪段。× 不要「磨 30 下」"],
     ["4", "第一次 裏押し", "换到较细且已整平的砥石；背面 0° 完全平贴；轻压、少量", "カエリ 被处理。× 不是把背面磨亮"],
@@ -866,7 +856,8 @@ A(T([900, 1900, 3400, 3430],
     ["7", "最终去毛刺 ＋ 验收", "正面极轻处理 → 背面 0° 极轻 裏押し → 必要时重复极少次数。然后强光看刃口 → 检查返刃 → 切纸 → 实际切鱼", "カエリ 彻底消失；入刀容易 ＋ 抜け 顺畅 ＋ 切面干净"],
   ]));
 
-A(diagram("fig9-1", "图 9-1　一次完整的柳刃磨刀 SOP —— 七个步骤，以及每一步不满足时该怎么办（本图为本文档绘制）"));
+A(diagram("fig9-1a", "图 9-1a　一次完整的柳刃磨刀 SOP：STEP 1–4，以及每一步不满足时该怎么办（本图为本文档绘制）"));
+A(diagram("fig9-1b", "图 9-1b　一次完整的柳刃磨刀 SOP：STEP 5–7 与重要限定（本图为本文档绘制）"));
 A(H2("9.2 压缩成一句"));
 A(box(null, [[["检查 → 面直し → #1000 建立刃口 → 出 カエリ → 轻 裏押し → #3000 细化 → 轻 裏押し → #6000/8000 仕上げ → 最终去毛刺 → 检查几何", { bold: true, size: 21, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 
@@ -923,7 +914,7 @@ A(H3("四个常见原因"));
 A(T([700, 2600, 6330],
   ["#", "原因", "机理"],
   [
-    ["1", "角度更低，根本没磨到刃先（最常见）", "在凸切刃（跷跷板结构）上，#1000 时你可能刚好磨到了 C 区刃先；换 #3000 后刀自然落回 B 区支点，你磨得很漂亮，但实际一直在抛光切刃中部。"],
+    ["1", "角度更低，根本没磨到刃先（刃口）—— 最常见", "在凸切刃（跷跷板结构）上，#1000 时你可能刚好磨到了 C 区刃先；换 #3000 后刀自然落回 B 区支点，你磨得很漂亮，但实际一直在抛光切刃中部。"],
     ["2", "压力过大，把已经很薄的刃先磨圆", "#1000 需要一定切削力，但到 #3000 仍保持同样压力，尤其在凸切刃上前后摇动，很容易在 C 区越过正确接触位置。结果不是「更精细」，而是「尖锐交汇 → 微圆刃」。"],
     ["3", "#1000 所谓的「非常锋利」其实有一部分来自 カエリ", "#1000 形成较明显毛刺时，纸张测试可能表现得非常锋利。到 #3000 毛刺脱落 → 暴露真正的刃口。你感觉是「#3000 把刀磨钝了」，实际上是 #1000 阶段的锋利度被毛刺虚高了。"],
     ["4", "#3000 砥石表面状态有问题", "砥石凹陷、表面堵塞（loading）、修正后表面过粗、研磨泥里混入 #1000 粗颗粒。换砥石时务必把刀、手、砥石台上的 #1000 泥浆冲干净。"],
@@ -1061,7 +1052,8 @@ A(P("因为刃口整体往上退了：原来切刃很薄，修完以后新的刃
 A(box(null, [[["刃线修复　→　切刃减薄　→　重新建立刃先　→　仕上げ（精磨）　→　去 カエリ", { bold: true, size: 21, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 A(P("这一步很多新手会漏掉。同理，刃线修正后也必须重新检查切刃厚度和整体几何。", { color: SLATE }));
 
-A(diagram("fig12-1", "图 12-1　修形的共同原则：不要磨低点，要降低它周围的高点；缺口消失只完成了一半（本图为本文档绘制）"));
+A(diagram("fig12-1a", "图 12-1a　不要磨低点，要降低它周围的高点；缺口消失只完成了一半（本图为本文档绘制）"));
+A(diagram("fig12-1b", "图 12-1b　切先 与 アゴ：最容易被磨坏的两处，以及停手边界（本图为本文档绘制）"));
 A(H2("12.4 切先（刀尖）与 アゴ（刀根）"));
 A(P("柳刃磨久以后「刀型漂掉」，往往先发生在这两个位置。核心原则：不要追求「每个位置磨一样多」，而要维持整条刃线。"));
 A(T([1700, 3400, 4530],
@@ -1329,7 +1321,7 @@ A(T([2400, 7230],
   ["位置", "角度"],
   [
     ["正面基础研磨", "不要背 10°、12°、15°。找到原来的切刃（主刃面），让它稳定接触砥石 —— 刀本身的几何决定基础角度"],
-    ["精修刃先（仅当原刀为 ハマグリ刃 时）", "从基础切刃角度，在刃先附近极轻微增加接触角度 / 改变压力（约 1–3° 量级，刀背抬高约 0.5–1.6 mm）。不是突然抬高制造明显小刃"],
+    ["精修刃先（刃口）—— 仅当原刀为 ハマグリ刃 时", "从基础切刃角度，在刃先附近极轻微增加接触角度 / 改变压力（约 1–3° 量级，刀背抬高约 0.5–1.6 mm）。不是突然抬高制造明显小刃"],
     ["背面 裏押し", "0°，完全平贴砥石。这一条不要自行发挥"],
   ]));
 
@@ -1400,7 +1392,7 @@ A(T([1250, 1350, 1150, 1150, 4730],
     ["S28.png", "1024×1536", "采用（图 10-2）", "10 张", "#3000 变钝专题：原因、诊断、补救、预防"],
     ["S29.png", "1180×1333", "未采用", "—", "第 3 节含一条镜像倒置的乱码文字带；第 5 节标题误作「姐度控制参考」（应为「角度」）。属原图生成缺陷，对人类阅读不友好。其全部内容已由 S28（原因 / 诊断 / 补救 / 预防）与 S30（正视图角度关系）覆盖"],
     ["S30.png", "1536×1024", "采用（图 3-3）", "7 张", "正视图角度关系。其角度数值的适用范围见 3.5 节。原图第 6 节步骤 ② 有轻微字形重叠，属源文件问题，不影响判读"],
-    ["（本文档绘制）", "2080×约1200", "新增 5 张", "—", "图 6-1 裏押し 失控链条 / 图 7-1 カエリ 全周期 / 图 8-1 面直し / 图 9-1 SOP 流程 / 图 12-1 修形原则 —— 对应第 6、7、8、9、12 章，这五章在原始素材中没有任何配图"],
+    ["（本文档绘制）", "2080×1014–1580", "新增 5 组 / 10 张", "—", "图 6-1 裏押し 失控链条 / 图 7-1 カエリ 全周期 / 图 8-1 面直し / 图 9-1 SOP 流程 / 图 12-1 修形原则 —— 对应第 6、7、8、9、12 章，这五章在原始素材中没有任何配图。每组各拆为 a / b 两幅，使图内正文稳定落在约 9～10 pt"],
   ]));
 A(P("采用的 10 张原图内容本身未做任何重绘或改动 —— 分解图是原图的无损裁切，按面板的真实分隔带切分，再按约 42 px/cm 定尺寸放大。补绘的 5 张说明图不改写原课程结论，只是把已有的文字结论画成图。", { color: SLATE }));
 
