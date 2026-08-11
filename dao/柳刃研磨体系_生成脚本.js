@@ -30,17 +30,109 @@ function run(text, o = {}) {
     italics: o.italics, color: o.color, highlight: o.highlight });
 }
 
-// Normalize any of: string | TextRun | [text,opts] pair | array of the above (nested)
-// into a flat array of TextRun.
-function toRuns(x, o = {}) {
-  if (typeof x === "string") return [run(x, o)];
+// ---------------------------------------------------------------------
+// Japanese-term annotation.
+//
+// Convention: EVERY Japanese technical term is written 日文（中文） throughout
+// the document. Applied here at build time rather than by hand so that all 86
+// tables, captions, callouts and headings stay consistent.
+//
+// Scope rule: one gloss per term per *block* (a paragraph, list item, table
+// cell, callout line, caption or heading). A reader landing on any single block
+// anywhere in the document always sees the Chinese gloss; but a term is not
+// glossed twice inside the same sentence.
+//
+// Deliberately NOT auto-glossed: 柳刃, 包丁, 砥石 — 砥石 is ordinary Chinese,
+// and 柳刃/包丁 are the document's subject, defined in ch.1 and Appendix A;
+// glossing them in every block would add ~400 repetitions of no value.
+const TERMS = [
+  ["ダイヤモンド砥石", "金刚石砥石"], ["メラミンスポンジ", "美耐皿海绵 / 魔术海绵"],
+  ["青紙スーパー", "青纸超级钢"], ["ハマグリ刃", "蛤刃 / 微凸刃"],
+  ["レジノイド", "树脂结合剂"], ["刃の黒幕", "刃之黑幕"],
+  ["中仕上砥", "中精磨砥石"], ["本刃付け", "本开刃"], ["刃付け師", "开刃研磨师"],
+  ["刃こぼれ", "崩刃 / 缺口"], ["引き切り", "拉切"], ["白紙一号", "白纸一号"],
+  ["白紙二号", "白纸二号"], ["青紙二号", "青纸二号"], ["銀紙三号", "银三"],
+  ["しのぎ筋", "镐线"], ["刃付け", "开刃几何"], ["裏押し", "背面平磨"],
+  ["裏すき", "背面凹槽"], ["面直し", "砥石整平"], ["研ぎ汁", "研磨泥"],
+  ["研ぎ師", "磨刀师"], ["霞研ぎ", "霞面研磨"], ["和包丁", "日式厨刀"],
+  ["洋包丁", "西式厨刀"], ["共ズリ", "两石互磨"], ["仕上げ", "精磨"],
+  ["仕上砥", "精磨砥石"], ["カエリ", "返刃 / 毛刺"], ["切刃", "主刃面"],
+  ["刃先", "刃口"], ["刃線", "刃线"], ["切先", "刀尖"], ["小刃", "二次刃面"],
+  ["平地", "刀身平面"], ["裏刃", "背面刃"], ["片刃", "单刃"], ["荒砥", "粗砥石"],
+  ["中砥", "中砥石"], ["番手", "粒度号"], ["抜け", "通过感 / 离刃感"],
+  ["地金", "软铁 / 软钢"], ["境目", "钢与地金的结合线"], ["本焼", "本烧"],
+  ["刃文", "淬火纹"], ["鏡面", "镜面"], ["白紙", "白纸钢"], ["青紙", "青纸钢"],
+  ["銀三", "银三"], ["アゴ", "刀根"], ["研ぎ", "研磨"], ["鋼", "刃钢"],
+  ["峰", "刀背"], ["霞", "霞面"],
+].sort((a, b) => b[0].length - a[0].length);
+
+// A parenthetical that is just a reading/gloss we should normalize away.
+const GLOSSY = /^[^）]*$/;
+function isGlossParen(inner, gloss) {
+  if (inner === gloss) return true;
+  // reading forms like 「きりは / Kiriba，主刃面」 or 「背面平磨/背押」
+  return /[぀-ヿ]\s*\/|\/\s*[A-Za-z]|[A-Za-z]{3,}，/.test(inner)
+      || inner.replace(/\s/g, "") === gloss.replace(/\s/g, "");
+}
+
+function annotate(text, seen) {
+  if (typeof text !== "string" || !text) return text;
+  let s = text;
+  const prot = []; // protected [start,end) ranges (already-processed spans)
+  const overlaps = (a, b) => prot.some(([x, y]) => a < y && x < b);
+  for (const [term, gloss] of TERMS) {
+    let i = 0;
+    while ((i = s.indexOf(term, i)) !== -1) {
+      const end = i + term.length;
+      if (overlaps(i, end)) { i = end; continue; }
+      // is it already followed by a parenthetical?
+      let tail = 0, inner = null;
+      if (s[end] === "（") {
+        const close = s.indexOf("）", end);
+        if (close !== -1) { inner = s.slice(end + 1, close); tail = close - end + 1; }
+      }
+      // A term sitting inside an existing （…） takes 〔…〕 for its gloss, which
+      // is the correct Chinese nesting bracket — 「（… 裏押し〔背面平磨〕 …）」
+      // rather than a malformed 「（… 裏押し（背面平磨） …）」.
+      let depth = 0;
+      for (let k = 0; k < i; k++) {
+        if (s[k] === "（") depth++; else if (s[k] === "）") depth--;
+      }
+      const ob = depth > 0 ? "〔" : "（", cb = depth > 0 ? "〕" : "）";
+      const first = !seen.has(term);
+      let repl;
+      if (first) { repl = term + ob + gloss + cb; seen.add(term); }
+      else if (inner !== null && isGlossParen(inner, gloss)) repl = term;
+      else { i = end; continue; }
+      const cut = (inner !== null && (first || isGlossParen(inner, gloss))) ? tail : 0;
+      s = s.slice(0, i) + repl + s.slice(end + cut);
+      const newEnd = i + repl.length;
+      prot.push([i, newEnd]);
+      for (let k = 0; k < prot.length - 1; k++) {
+        const d = repl.length - (term.length + cut);
+        if (prot[k][0] > i) { prot[k][0] += d; prot[k][1] += d; }
+      }
+      i = newEnd;
+    }
+  }
+  return s;
+}
+
+// Normalize any of: string | TextRun | [text,opts] pair | array of the above
+// (nested) into a flat array of TextRun, annotating Japanese terms as we go.
+// `seen` is the per-block set; pass NOGLOSS to disable (glossary tables).
+const NOGLOSS = null;
+function toRuns(x, o = {}, seen) {
+  if (seen === undefined) seen = new Set();
+  const mk = (t, oo) => run(seen ? annotate(t, seen) : t, oo);
+  if (typeof x === "string") return [mk(x, o)];
   if (!Array.isArray(x)) return [x];
   const out = [];
   for (const el of x) {
-    if (typeof el === "string") out.push(run(el, o));
+    if (typeof el === "string") out.push(mk(el, o));
     else if (Array.isArray(el)) {
-      if (typeof el[0] === "string") out.push(run(el[0], el[1] || {}));
-      else out.push(...toRuns(el, o));
+      if (typeof el[0] === "string") out.push(mk(el[0], el[1] || {}));
+      else out.push(...toRuns(el, o, seen));
     } else out.push(el);
   }
   return out;
@@ -61,7 +153,9 @@ function P(text, o = {}) {
 
 // rich paragraph: array of [text, opts] pairs
 function RP(parts, o = {}) {
-  return P(parts.map(([t, po]) => run(t, po || {})), o);
+  // Hand the raw [text, opts] pairs to P so toRuns() applies term annotation;
+  // building the TextRuns here would bypass it.
+  return P(parts, o);
 }
 
 function H1(t) {
@@ -69,21 +163,21 @@ function H1(t) {
     heading: HeadingLevel.HEADING_1, pageBreakBefore: true,
     spacing: { before: 0, after: 220, line: 300 },
     border: { bottom: { style: BorderStyle.SINGLE, size: 12, color: NAVY, space: 6 } },
-    children: [new TextRun({ text: t, font: F, size: 30, bold: true, color: NAVY })],
+    children: [new TextRun({ text: annotate(t, new Set()), font: F, size: 30, bold: true, color: NAVY })],
   });
 }
 function H2(t) {
   return new Paragraph({
     heading: HeadingLevel.HEADING_2,
     spacing: { before: 280, after: 120, line: 300 }, keepNext: true,
-    children: [new TextRun({ text: t, font: F, size: 25, bold: true, color: BLUE })],
+    children: [new TextRun({ text: annotate(t, new Set()), font: F, size: 25, bold: true, color: BLUE })],
   });
 }
 function H3(t) {
   return new Paragraph({
     heading: HeadingLevel.HEADING_3,
     spacing: { before: 200, after: 90, line: 300 }, keepNext: true,
-    children: [new TextRun({ text: t, font: F, size: 22, bold: true, color: SLATE })],
+    children: [new TextRun({ text: annotate(t, new Set()), font: F, size: 22, bold: true, color: SLATE })],
   });
 }
 
@@ -102,7 +196,7 @@ function box(title, lines, o = {}) {
   const bar = o.bar || BLUE;
   const kids = [];
   if (title) kids.push(new Paragraph({ spacing: { before: 20, after: 60 },
-    children: [run(title, { bold: true, color: bar, size: 21 })] }));
+    children: [run(annotate(title, new Set()), { bold: true, color: bar, size: 21 })] }));
   lines.forEach((l) => {
     kids.push(new Paragraph({ spacing: { before: 10, after: 40, line: 300 },
       children: toRuns(l, { size: 21 }) }));
@@ -127,9 +221,10 @@ function box(title, lines, o = {}) {
 }
 
 // data table
-function T(cols, header, rows) {
+function T(cols, header, rows, opt = {}) {
   const cell = (content, isH, i, idx) => {
     const arr = Array.isArray(content) ? content : [content];
+    const seen = opt.noGloss ? NOGLOSS : new Set();   // one gloss per cell
     return new TableCell({
       width: { size: cols[i], type: WidthType.DXA },
       shading: { type: ShadingType.CLEAR, color: "auto",
@@ -137,7 +232,8 @@ function T(cols, header, rows) {
       margins: { top: 70, bottom: 70, left: 110, right: 110 },
       children: arr.map((t) => new Paragraph({
         spacing: { before: 10, after: 10, line: 260 },
-        children: [run(t, { size: 19, bold: isH, color: isH ? "FFFFFF" : undefined })],
+        children: [run(seen ? annotate(t, seen) : t,
+          { size: 19, bold: isH, color: isH ? "FFFFFF" : undefined })],
       })),
     });
   };
@@ -176,9 +272,50 @@ function figure(file, caption, maxWcm = 17, maxHcm = 21.5) {
   })];
   if (caption) kids.push(new Paragraph({
     alignment: AlignmentType.CENTER, spacing: { before: 0, after: 200 },
-    children: [run(caption, { size: 18, color: GREY, italics: false })],
+    children: [run(annotate(caption, new Set()), { size: 18, color: GREY, italics: false })],
   }));
   return kids;
+}
+
+
+const PANELS = JSON.parse(fs.readFileSync(path.join(__dirname, "panels.json"), "utf8"));
+
+// Emit an image from an arbitrary path at a chosen display size.
+function imgFig(file, caption, maxWcm, maxHcm, px, py) {
+  let w = maxWcm, h = (py / px) * maxWcm;
+  if (h > maxHcm) { h = maxHcm; w = (px / py) * maxHcm; }
+  const kids = [new Paragraph({
+    alignment: AlignmentType.CENTER, spacing: { before: 130, after: 50 },
+    children: [new ImageRun({ type: file.endsWith(".png") ? "png" : "jpg",
+      data: fs.readFileSync(file),
+      transformation: { width: Math.round(w * PX), height: Math.round(h * PX) } })],
+  })];
+  if (caption) kids.push(new Paragraph({
+    alignment: AlignmentType.CENTER, spacing: { before: 0, after: 180 },
+    children: [run(annotate(caption, new Set()), { size: 18, color: GREY })],
+  }));
+  return kids;
+}
+
+// The split panels for one source infographic. Each panel is sized so its text
+// lands at ~42 px/cm — roughly 2x the magnification of the whole-image
+// placement (~90 px/cm), which is the point of splitting them at all.
+const LETTERS = "abcdefghijklmnopqrstuvwxyz";
+function panelSet(srcPng, figNo) {
+  const out = [];
+  PANELS[srcPng].forEach((p, i) => {
+    const w = Math.min(17, Math.max(6.8, p.w / 42));
+    out.push(...imgFig(path.join(__dirname, "panels", p.name),
+      `图 ${figNo}${LETTERS[i]}　${p.title}`, w, 20.5, p.w, p.h));
+  });
+  return out;
+}
+
+function diagram(name, caption) {
+  const f = path.join(__dirname, "diagrams", name + ".png");
+  const b = fs.readFileSync(f);
+  const px = b.readUInt32BE(16), py = b.readUInt32BE(20);
+  return imgFig(f, caption, 17, 22.5, px, py);
 }
 
 // read png dimensions
@@ -238,10 +375,11 @@ A(T([1500, 3200, 4930],
   ]));
 
 A(H2("二、日文术语的处理约定"));
-A(P("原课程从第 4 课起统一采用「日文（中文）」的写法。本文档沿用并强化这一约定："));
-A(bullet([...[["正文中每章首次出现的日文术语，写成 ", {}], ["日文（读音 / 中文译名）", { bold: true }], ["，例如：裏押し（うらおし / Uraoshi，背面平磨）。", {}]]]));
-A(bullet("同章重复出现时简写为「日文（中文）」，如 裏押し（背面平磨）。"));
-A(bullet([[["附录 A 提供 ", {}], ["完整术语总表", { bold: true }], ["（日文 · 读音 · 罗马音 · 中文译名 · 释义），共 45 条，可独立查阅。", {}]]]));
+A(P("原课程从第 4 课起才开始统一采用「日文（中文）」的写法，在此之前大量日文术语是不加注释直接出现的。本文档从第一页起、全文统一执行这一约定："));
+A(bullet([[["全文所有日文专用术语一律写成 ", {}], ["日文（中文）", { bold: true }], ["，例如 裏押し（背面平磨）、カエリ（返刃 / 毛刺）、しのぎ筋（镐线）。正文、表格、图注、章节标题、方框一律适用。", {}]]]));
+A(bullet([[["注释粒度：每个独立段落、每个表格单元格、每条列表项、每张图注、每个标题各注一次。", { bold: true }], ["这样无论从文档哪一处、哪一张表格开始读，都能就地看到中文释义而不必回翻；同时不会在同一句话里把同一个词注释两遍。", {}]]]));
+A(bullet([[["三个词不做逐处注释：", { bold: true }], ["「砥石」本身即通用中文词；「柳刃」「包丁」是本文档的主题词，已在第 1 章与附录 A 中定义。若对它们也逐块注释，全文会多出约 400 处重复且无信息量的括号。", {}]]]));
+A(bullet([[["附录 A 提供 ", {}], ["完整术语总表", { bold: true }], ["（日文 · 读音 · 罗马音 · 中文译名 · 释义），共 45 条。", {}], ["读音与罗马音只在附录 A 出现", { bold: true }], ["，不进入正文 —— 正文保持「日文（中文）」的单一形式，避免长括号打断阅读。", {}]]]));
 
 A(H2("三、内容分级标记"));
 A(P("原课程反复强调一点：不同师傅、不同刀型、不同钢材会采取不同策略，不应把个人经验伪装成唯一标准。本文档因此对结论做了分级标注："));
@@ -255,9 +393,12 @@ A(T([2100, 7530],
   ]));
 
 A(H2("四、图版说明"));
-A(P("dao/ 目录内 11 张配图分辨率均在 1024×1024 以上（多数为 1536×1024），在 A4 幅面上以约 170–230 DPI 呈现，清晰度足够，因此未做重绘。需注意两点："));
-A(bullet("这些配图信息密度很高，纸面阅读时建议配合电子版缩放查看。为此，本文档已将每张图的关键判读内容同步转写为正文表格 —— 即使不看图，文档本身也是完整可用的。"));
+A(P("dao/ 目录提供了 11 张配图。它们的分辨率并不低（多为 1536×1024），但信息密度极高 —— 一张图往往塞进 6～9 个独立面板。整张图放在 A4 版心上时，面板内的正文只有约 5～6 pt，纸面阅读非常吃力。因此本文档对配图做了三件事："));
+A(numItem([[["总览 + 分解。", { bold: true }], ["每张原图先以「（总览）」整幅呈现，用作定位地图；随后拆成分解图逐一放大。分解边界不是目测的，而是用一个「低方差行 / 列」检测程序找出面板之间的真实分隔带 —— 早期目测版本曾把 S25、S27、S28、S30 的若干面板从中间切断。", {}]]]));
+A(numItem([[["10 张原图共拆出 75 张分解图。", { bold: true }], ["每张分解图按其像素宽度定尺寸，使图内文字稳定落在约 42 px/cm，相当于整幅呈现（约 90 px/cm）的 ", {}], ["2 倍放大", { bold: true }], ["，正文字号约 11～12 pt，纸面可直接阅读。", {}]]]));
+A(numItem([[["补绘 5 张说明图。", { bold: true }], ["第 6、7、8、9、12 章在原始素材中完全没有配图，而它们恰好是全课最不可逆（裏押し）、最容易误解（カエリ 的双重身份）、最反直觉（修低点要磨周围）的部分。这 5 张为本文档绘制，图注中标注「本图为本文档绘制」以便与原始素材区分。", {}]]]));
 A(bullet([[["S29.png 未被采用。", { bold: true, color: RED }], ["该图第 3 节存在一条镜像倒置的乱码文字带，第 5 节标题误作「姐度控制参考」（应为「角度」），属于原图生成缺陷。其内容与 S28.png、S30.png 完全重叠，故以后两图替代。详见附录 C。", {}]]]));
+A(bullet("此外，各图的关键判读内容仍然同步转写为正文表格 —— 即使完全不看图，文档本身也是完整可用的。"));
 
 A(spacer(200));
 A(box("阅读建议", [
@@ -325,7 +466,8 @@ A(T([1300, 8330],
   ]));
 A(RP([["【结构原则】", { bold: true, color: NAVY }], ["　藤次郎（TOJIRO）对传统和包丁结构的说明非常明确：背面并不是一整块平面，而是有一个凹陷的 裏すき。它的作用之一是减少背面与砥石的接触面积，帮助建立稳定的平面和锋利刃口，并影响食材脱离刀面的性能。", {}]]));
 
-A(figure("s7.png", "图 2-1　しのぎ筋（镐线）与切刃（主刃面）详解 —— 正面结构、「越磨越厚」的成因、记号笔法判读"));
+A(figure("s7.png", "图 2-1（总览）　しのぎ筋（镐线）与切刃（主刃面）详解 —— 正面结构、「越磨越厚」的成因、记号笔法判读"));
+A(panelSet("s7.png", "2-1"));
 
 A(H2("2.2 各部位的功能与研磨态度"));
 A(T([1750, 1450, 3100, 3330],
@@ -367,7 +509,8 @@ A(T([2400, 3600, 3630],
   ]));
 A(P("这两个角度要同时掌握，才能磨出又薄又直的柳刃。", { color: SLATE }));
 
-A(figure("s1.png", "图 3-1　柳刃的磨刀角度 —— 基础角的找法、蛤刃微抬、背面 0°，以及「研磨角度 / 摆放角度」的区分"));
+A(figure("s1.png", "图 3-1（总览）　柳刃的磨刀角度 —— 基础角的找法、蛤刃微抬、背面 0°，以及「研磨角度 / 摆放角度」的区分"));
+A(panelSet("s1.png", "3-1"));
 
 A(H2("3.2 正面基础角度 ＝ 让切刃面贴住砥石"));
 A(RP([["【结构原则】", { bold: true, color: NAVY }], ["　柳刃从 しのぎ筋（镐线）到 刃先（刃口）本身已经形成了一个切刃面 —— 它就是刀匠提前给你的「角度导向」。堺一文字明确指出：和包丁因为有 しのぎ筋 和切刃，可以根据这个既有面找到砥石接触角度。", {}]]));
@@ -397,7 +540,8 @@ A(box("初学者的安全做法", [
   [[...WARN], ["宁可蛤刃做得不明显，也不要抬角过头。前几次练习建议从「几乎不抬 → 约 0.5 mm 级微抬」开始体会。", { bold: true }]],
 ]));
 
-A(figure("S25.png", "图 3-2　切刃贴紧砥石后需要再抬起多少度 —— 基准角、1–3° 微抬的实际高度、记号笔磨痕对比"));
+A(figure("S25.png", "图 3-2（总览）　切刃贴紧砥石后需要再抬起多少度 —— 基准角、1–3° 微抬的实际高度、记号笔磨痕对比"));
+A(panelSet("S25.png", "3-2"));
 
 A(H2("3.4 背面角度 ＝ 0°"));
 A(box(null, [
@@ -414,7 +558,8 @@ A(bullet([[["把这些数字当作事后校验值，不要当作事前设定值�
 A(bullet("S30 的真正价值不在具体数值，而在它把「刀背高度变化 → 接触点在切刃上移动」这一因果关系可视化了：角度小 → 接触点上移（靠镐线）；角度大 → 接触点下移（靠刃口）。这个映射关系是普适的，与具体是 11° 还是 13° 无关。"));
 A(bullet("凡两者冲突时，以「找切刃面 / 看磨痕」为准。"));
 
-A(figure("S30.png", "图 3-3　贴紧砥石后的正视图（从刀尖看向刀柄）—— 刀背高度与接触点位置的映射关系"));
+A(figure("S30.png", "图 3-3（总览）　贴紧砥石后的正视图（从刀尖看向刀柄）—— 刀背高度与接触点位置的映射关系"));
+A(panelSet("S30.png", "3-3"));
 
 // =====================================================================
 A(H1("第 4 章　动作体系：分段、手势与压力"));
@@ -490,7 +635,8 @@ A(box("第一次练习的安全流程（记号笔测试）", [
 ]));
 A(RP([[...NG], ["何时说明「抬得过高」：只有最下面出现一条很窄的、与刃口平行的亮线 / 磨痕，切刃上部磨痕消失 —— 这是在制造 小刃（二次刃面）。应立即降低刀背角度，回到 B 或从 B 向 C 轻微移动。", {}]]));
 
-A(figure("S25-2.png", "图 4-1　凸切刃（跷跷板现象）的磨刃方法 —— A/B/C 三段压力法", 16.2, 22.5));
+A(figure("S25-2.png", "图 4-1（总览）　凸切刃（跷跷板现象）的磨刃方法 —— A/B/C 三段压力法", 16.2, 22.5));
+A(panelSet("S25-2.png", "4-1"));
 
 // =====================================================================
 A(H1("第 5 章　记号笔法：贯穿全课的核心训练工具"));
@@ -555,6 +701,7 @@ A(H2("6.5 频率：不是「正面 30 下、背面 30 下」"));
 A(P("柳刃与双刃刀不同，不能机械地理解成「正 1 下 → 背 1 下 × 20」。实际思路更接近："));
 A(box(null, [[["正面完成精磨　→　背面 0° 轻触处理毛刺　→　检查　→　必要时重复极少次数", { bold: true, size: 22, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 A(P("尤其进入细砥阶段以后，裏押し 的动作应该非常克制。"));
+A(diagram("fig6-1", "图 6-1　背面结构与「裏押し」的失控链条 —— 裏押し带的宽度，就是判断背面有没有被磨过头的唯一指标（本图为本文档绘制）"));
 
 A(H2("6.6 最容易犯的错误"));
 A(RP([[...NG], ["发现还有一点毛刺 → 背面再磨 20 下 → 还不放心，再磨 20 下。", { bold: true, color: RED }]]));
@@ -578,6 +725,7 @@ A(T([2000, 2500, 5130],
   ]));
 A(RP([[...NG], ["「毛刺越大越好」是错误的。", { bold: true, color: RED }], ["貝印只要求整条刃线形成能够确认的细小返刃；磨出巨大毛刺通常只意味着你多磨掉了钢材。", {}]]));
 
+A(diagram("fig7-1", "图 7-1　カエリ 的全周期：#1000 必须出现 → 精磨阶段越来越小 → 最终必须归零（本图为本文档绘制）"));
 A(H2("7.3 怎么摸 カエリ"));
 A(numItem("手指从刀背方向，向刃口方向轻轻滑。"));
 A(numItem("到刃口时，如果感觉到非常细微的「挂手 / 小台阶」，就是 カエリ。"));
@@ -672,6 +820,7 @@ A(box("最省钱的正确做法（针对 #5000 / #8000 级仕上砥）", [
   [[...WARN], ["前提：拿来修 #5000 的那块 #1000/#2000 本身必须是平的，否则你是在拿一个弯曲基准去修另一块砥石。", { bold: true }]],
 ]));
 
+A(diagram("fig8-1", "图 8-1　面直し（砥石整平）：凹砥石会把自己的曲率复制到刀上，铅笔井字格法与修正番手的配对（本图为本文档绘制）"));
 A(H3("整平频率与使用习惯"));
 A(bullet("不要等到肉眼看到「大坑」。形成「经常检查、小幅整平」的习惯，比「用十几次 → 凹得很严重 → 一次磨掉很多」合理。"));
 A(bullet([[["准备做 裏押し 前，优先级最高的一件事就是：先确认砥石是平的。", { bold: true }]]]));
@@ -695,7 +844,7 @@ A(H3("判断顺序"));
 A(numItem("看厂家说明。出现「Splash & Go / 水をかけて使用」→ 只需淋水，通常不要长期泡；出现「使用前に○分吸水」→ 使用前浸泡，但这也不等于可以永久泡水保存；只有厂家明确允许「常時水中保管 / permasoak」，才建议长期泡。"));
 A(numItem("查具体品牌 ＋ 系列 ＋ 番手。同一品牌甚至同一系列，不同番数都可能要求不同。"));
 A(numItem("不知道型号的砥石，一律按「不长期泡」处理：使用前短时间吸水，用后阴干保存。"));
-A(RP([["需特别注意：", { bold: true }], ["树脂结合（レジノイド / Resinoid）、某些高密度陶瓷 / 镁质结合砥石对长期浸水可能比较敏感，可能出现软化、开裂、结合剂劣化。「需要泡 10–20 分钟」和「可以 365 天泡在水里」是两个完全不同的概念。", {}]]));
+A(RP([["需特别注意：", { bold: true }], ["レジノイド（树脂结合剂）、某些高密度陶瓷 / 镁质结合砥石对长期浸水可能比较敏感，可能出现软化、开裂、结合剂劣化。「需要泡 10–20 分钟」和「可以 365 天泡在水里」是两个完全不同的概念。", {}]]));
 A(H3("日常养护流程"));
 A(P("使用 → 清掉研磨泥 / 金属屑 → 检查平面 → 必要时 面直し → 擦掉表面水 → 阴凉通风处自然干燥 → 干燥保存。"));
 A(RP([[...NG], ["不要太阳暴晒、吹风机、暖气烘或风扇直吹；快速且不均匀的干燥可能导致开裂。Shapton 也明确要求常温、避免直射日光和急速干燥。", {}]]));
@@ -717,6 +866,7 @@ A(T([900, 1900, 3400, 3430],
     ["7", "最终去毛刺 ＋ 验收", "正面极轻处理 → 背面 0° 极轻 裏押し → 必要时重复极少次数。然后强光看刃口 → 检查返刃 → 切纸 → 实际切鱼", "カエリ 彻底消失；入刀容易 ＋ 抜け 顺畅 ＋ 切面干净"],
   ]));
 
+A(diagram("fig9-1", "图 9-1　一次完整的柳刃磨刀 SOP —— 七个步骤，以及每一步不满足时该怎么办（本图为本文档绘制）"));
 A(H2("9.2 压缩成一句"));
 A(box(null, [[["检查 → 面直し → #1000 建立刃口 → 出 カエリ → 轻 裏押し → #3000 细化 → 轻 裏押し → #6000/8000 仕上げ → 最终去毛刺 → 检查几何", { bold: true, size: 21, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 
@@ -751,7 +901,8 @@ A(T([3900, 5730],
     ["局部不接触", "先检查砥石平面度和刀本身几何，不要猛磨"],
     ["しのぎ筋 变成波浪", "分段压力 / 研磨量出现问题，立即停止盲磨。每磨一段时间就停下来、擦干、从侧面观察整条镐线，不要等最后才检查"],
   ]));
-A(figure("s17.png", "图 10-1　看研磨痕，判断哪里磨错了 —— 五种典型磨痕、成因与修正方向"));
+A(figure("s17.png", "图 10-1（总览）　看研磨痕，判断哪里磨错了 —— 五种典型磨痕、成因与修正方向"));
+A(panelSet("s17.png", "10-1"));
 
 A(H2("10.3 症状 → 原因 → 对策 总表"));
 A(T([2600, 2500, 2600, 1930],
@@ -798,7 +949,8 @@ A(box(null, [[["换更细的砥石，不是「重新磨一次刀」，而是精�
 A(P("对凸切刃，第一次可以：涂记号笔 → #3000 磨 3 下 → 看 → 调整 → 再 3 下。等手真正记住 B→C 的移动量，再脱离记号笔。"));
 A(RP([["口诀：", { bold: true }], ["#1000 锋利、#3000 变钝 —— 先查刃先接触，不要先怪砥石。", { bold: true, color: NAVY }]]));
 
-A(figure("S28.png", "图 10-2　为什么 #1000 磨完很锋利，而 #3000 磨完反而变钝 —— 原因、诊断、补救与预防", 15.6, 22.5));
+A(figure("S28.png", "图 10-2（总览）　为什么 #1000 磨完很锋利，而 #3000 磨完反而变钝 —— 原因、诊断、补救与预防", 15.6, 22.5));
+A(panelSet("S28.png", "10-2"));
 
 A(H2("10.5 专题二：切刃有弧形，需要磨平吗"));
 A(box(null, [[["结论：先不要为了「平」直接把它磨平。要先判断弧形的性质，再决定处理方式。切刃一旦磨掉钢材是不可逆的。", { bold: true, size: 21 }]]], { fill: "FDF6E7", bar: "B7791F" }));
@@ -818,8 +970,10 @@ A(RP([[...WARN], ["特别提醒：如果切刃贴到砥石上，中间某些区�
 A(H3("修正后必须走完的后半程"));
 A(P("#3000 → #6000/#8000 → 裏押し（背面平磨）→ 去毛刺 → 验收。"));
 
-A(figure("S27.png", "图 10-3　切刃有弧形要不要磨平（一）—— 横截面 vs 长度方向两种情况的区分与判断表"));
-A(figure("S26.png", "图 10-4　切刃有弧形要不要磨平（二）—— 弧形的常见形态、判断流程与修正步骤", 15.6, 22.5));
+A(figure("S27.png", "图 10-3（总览）　切刃有弧形要不要磨平（一）—— 横截面 vs 长度方向两种情况的区分与判断表"));
+A(panelSet("S27.png", "10-3"));
+A(figure("S26.png", "图 10-4（总览）　切刃有弧形要不要磨平（二）—— 弧形的常见形态、判断流程与修正步骤", 15.6, 22.5));
+A(panelSet("S26.png", "10-4"));
 
 // =====================================================================
 A(H1("第 11 章　验收：怎么判断柳刃真的磨好了"));
@@ -847,7 +1001,8 @@ A(T([3600, 3000, 3030],
   ]));
 A(box(null, [[["真正会磨刀的人不是只会说「这把刀不锋利」，而是能判断：到底是刃先的问题，还是切刃几何的问题。", { bold: true }]]], { fill: "EAF0F8", bar: BLUE }));
 
-A(figure("S23.png", "图 11-1　怎么判断柳刃真的磨好了 —— 五关验收、诊断对照表与验收顺序"));
+A(figure("S23.png", "图 11-1（总览）　怎么判断柳刃真的磨好了 —— 五关验收、诊断对照表与验收顺序"));
+A(panelSet("S23.png", "11-1"));
 
 // =====================================================================
 A(H1("第 12 章　进阶：薄刃化与修形"));
@@ -906,6 +1061,7 @@ A(P("因为刃口整体往上退了：原来切刃很薄，修完以后新的刃
 A(box(null, [[["刃线修复　→　切刃减薄　→　重新建立刃先　→　仕上げ（精磨）　→　去 カエリ", { bold: true, size: 21, color: NAVY }]]], { fill: "EAF0F8", bar: NAVY }));
 A(P("这一步很多新手会漏掉。同理，刃线修正后也必须重新检查切刃厚度和整体几何。", { color: SLATE }));
 
+A(diagram("fig12-1", "图 12-1　修形的共同原则：不要磨低点，要降低它周围的高点；缺口消失只完成了一半（本图为本文档绘制）"));
 A(H2("12.4 切先（刀尖）与 アゴ（刀根）"));
 A(P("柳刃磨久以后「刀型漂掉」，往往先发生在这两个位置。核心原则：不要追求「每个位置磨一样多」，而要维持整条刃线。"));
 A(T([1700, 3400, 4530],
@@ -965,7 +1121,7 @@ A(P("传统 霞（かすみ / Kasumi）柳刃通常是复合结构：鋼（は�
 A(bullet("地金 → 柔和、雾状灰白"));
 A(bullet("鋼 → 更深、更清晰、更有光泽"));
 A(bullet("两者交界处还能看到 境目（さかいめ / Sakaime，钢与地金的结合线）"));
-A(P("霞面的产生关键通常不是单纯「#1000 → #3000 → #6000 → #12000」，而是由砥石性质 ＋ 研磨泥 ＋ 压力 ＋ 地金性质 ＋ 表面平整度共同决定。尤其 天然砥石（てんねんといし / Tennen-toishi），不同石头对地金和鋼的研磨效果差异很大。这也是为什么高级霞研ぎ本身就是一门技术。"));
+A(P("霞面的产生关键通常不是单纯「#1000 → #3000 → #6000 → #12000」，而是由砥石性质 ＋ 研磨泥 ＋ 压力 ＋ 地金性质 ＋ 表面平整度共同决定。尤其是天然砥石，不同石头对地金和鋼的研磨效果差异很大。这也是为什么高级霞研ぎ本身就是一门技术。"));
 
 A(H2("14.2 本焼（本烧）不适用霞面那套逻辑"));
 A(P("本焼（ほんやき / Hon'yaki，本烧）通常是一整块钢通过差异淬火制作，不是传统的「鋼 ＋ 地金」霞结构。因此不能拿霞柳刃那套「地金出雾、刃钢出亮」的逻辑直接套过去。本焼 更常见的是追求均匀精细研磨 / 鏡面（きょうめん / Kyōmen，镜面）/ 刃文（はもん / Hamon，淬火纹）表现。"));
@@ -987,7 +1143,7 @@ A(T([2100, 3700, 3830],
   ["类型", "特点", "适用"],
   [
     ["人造砥石（人工砥石）", "最大优势是稳定、可预测。#1000 就是大致确定的研磨区间，同型号不同块之间差异也相对小", "基础训练首选。特别适合建立「角度 → 压力 → カエリ → 研磨量」之间的手感"],
-    ["天然砥石（てんねんといし）", "没有真正统一的「#6000 / #8000」精确番数体系。即使来自同一矿山，硬度、颗粒、研磨速度、泥浆性质、仕上げ 表现都可能不同", "重点不只是「更细」，而是独特的刃口性质、研磨反馈与霞面表现"],
+    ["天然砥石", "没有真正统一的「#6000 / #8000」精确番数体系。即使来自同一矿山，硬度、颗粒、研磨速度、泥浆性质、仕上げ 表现都可能不同", "重点不只是「更细」，而是独特的刃口性质、研磨反馈与霞面表现"],
   ]));
 A(H3("常见误区"));
 A(bullet([[["「天然 ＝ 自动比人造锋利」是错的。", { bold: true }], ["优秀的人造 #6000/#8000 完全可以把专业柳刃磨到非常高的工作锋利度。", {}]]]));
@@ -1099,7 +1255,7 @@ A(T([1900, 2100, 1700, 3930],
     ["裏押し", "うらおし / Uraoshi", "背面平磨", "既指背面凹面外围的窄接触带，也指 0° 平贴研磨这个动作"],
     ["ハマグリ刃", "はまぐりば / Hamaguri-ba", "蛤刃 / 微凸刃", "切刃区域形成的非常轻微、连续的凸曲面"],
     ["本刃付け", "ほんはづけ / Hon-hazuke", "本开刃", "更激进的极薄开刃，切入感更强但强度与容错率下降"],
-  ]));
+  ], { noGloss: true }));
 
 A(H2("A.2 研磨动作与现象"));
 A(T([1900, 2100, 1700, 3930],
@@ -1118,7 +1274,7 @@ A(T([1900, 2100, 1700, 3930],
     ["引き切り", "ひきぎり / Hiki-giri", "拉切", "刺身的标准切法，向自己方向拉"],
     ["抜け", "ぬけ / Nuke", "通过感 / 离刃感", "刀进入食材后是否顺畅通过、食材是否易于脱离刀面"],
     ["番手", "ばんて / Bante", "粒度号 / 目数", "即 #1000、#3000 中的数字"],
-  ]));
+  ], { noGloss: true }));
 
 A(H2("A.3 砥石"));
 A(T([1900, 2100, 1700, 3930],
@@ -1135,7 +1291,7 @@ A(T([1900, 2100, 1700, 3930],
     ["レジノイド", "Resinoid", "树脂结合（剂）", "对长期浸水可能较敏感"],
     ["刃の黒幕", "はのくろまく / Ha-no-Kuromaku", "刃之黑幕（Shapton 系列）", "硬、平面保持性好、切削快"],
     ["メラミンスポンジ", "Melamine sponge", "美耐皿海绵 / 魔术海绵", "清理水盒灰黑膜很有效"],
-  ]));
+  ], { noGloss: true }));
 
 A(H2("A.4 钢材与外观"));
 A(T([1900, 2100, 1700, 3930],
@@ -1153,7 +1309,7 @@ A(T([1900, 2100, 1700, 3930],
     ["青紙二号", "あおがみ / Aogami #2", "青纸二号", "含铬钨；保持性更好但更费磨"],
     ["青紙スーパー", "Aogami Super", "青纸超级钢", "更高合金与碳含量；通常更难磨"],
     ["銀紙三号（銀三）", "ぎんさん / Ginsan", "银三", "不锈钢，研磨表现接近碳钢"],
-  ]));
+  ], { noGloss: true }));
 
 // =====================================================================
 A(H1("附录 B　速查卡"));
@@ -1230,22 +1386,23 @@ A(T([2200, 3700, 3730],
   ]));
 
 A(H2("C.2 图版处理说明"));
-A(T([1500, 1700, 1400, 5030],
-  ["文件", "尺寸(px)", "处理", "说明"],
+A(T([1250, 1350, 1150, 1150, 4730],
+  ["文件", "尺寸(px)", "处理", "分解图", "说明"],
   [
-    ["s1.png", "1536×1024", "采用（图 3-1）", "角度体系总览。清晰度良好"],
-    ["s7.png", "1536×1024", "采用（图 2-1）", "しのぎ筋与切刃详解。清晰度良好"],
-    ["s17.png", "1536×1024", "采用（图 10-1）", "磨痕诊断。清晰度良好"],
-    ["S23.png", "1536×1024", "采用（图 11-1）", "五关验收。清晰度良好"],
-    ["S25.png", "1536×1024", "采用（图 3-2）", "微抬 1–3° 的量级。清晰度良好"],
-    ["S25-2.png", "1215×1295", "采用（图 4-1）", "A/B/C 三段压力法。竖长版式，已按页面高度等比缩放"],
-    ["S26.png", "1024×1536", "采用（图 10-4）", "切刃弧形判断与修正流程。竖长版式"],
-    ["S27.png", "1536×1024", "采用（图 10-3）", "切刃弧形两种情况的区分。与 S26 互补：S27 偏判断，S26 偏流程"],
-    ["S28.png", "1024×1536", "采用（图 10-2）", "#3000 变钝专题。竖长版式"],
-    ["S29.png", "1180×1333", "未采用", "第 3 节含一条镜像倒置的乱码文字带；第 5 节标题误作「姐度控制参考」（应为「角度」）。属原图生成缺陷，对人类阅读不友好。其全部内容已由 S28（原因 / 诊断 / 补救 / 预防）与 S30（正视图角度关系）覆盖"],
-    ["S30.png", "1536×1024", "采用（图 3-3）", "正视图角度关系。清晰度良好；其角度数值的适用范围见 3.5 节"],
+    ["s1.png", "1536×1024", "采用（图 3-1）", "8 张", "角度体系总览：基础角的找法、蛤刃微抬、背面 0°、两种「角度」的区分"],
+    ["s7.png", "1536×1024", "采用（图 2-1）", "6 张", "しのぎ筋 与切刃详解：正面结构、「越磨越厚」的成因、记号笔法判读"],
+    ["s17.png", "1536×1024", "采用（图 10-1）", "7 张", "磨痕诊断：五种典型磨痕、成因与修正方向"],
+    ["S23.png", "1536×1024", "采用（图 11-1）", "5 张", "五关验收与诊断对照表"],
+    ["S25.png", "1536×1024", "采用（图 3-2）", "7 张", "微抬 1～3° 的量级与记号笔磨痕对比"],
+    ["S25-2.png", "1215×1295", "采用（图 4-1）", "9 张", "凸切刃 A/B/C 三段压力法。原图第 ③ 节的三个分区实际按 A＋B / C 分栏，分解时已按真实分隔带切分"],
+    ["S26.png", "1024×1536", "采用（图 10-4）", "9 张", "切刃弧形的常见形态、判断流程与修正步骤"],
+    ["S27.png", "1536×1024", "采用（图 10-3）", "7 张", "切刃弧形两种情况的区分与处理判定。与 S26 互补：S27 偏判断，S26 偏流程"],
+    ["S28.png", "1024×1536", "采用（图 10-2）", "10 张", "#3000 变钝专题：原因、诊断、补救、预防"],
+    ["S29.png", "1180×1333", "未采用", "—", "第 3 节含一条镜像倒置的乱码文字带；第 5 节标题误作「姐度控制参考」（应为「角度」）。属原图生成缺陷，对人类阅读不友好。其全部内容已由 S28（原因 / 诊断 / 补救 / 预防）与 S30（正视图角度关系）覆盖"],
+    ["S30.png", "1536×1024", "采用（图 3-3）", "7 张", "正视图角度关系。其角度数值的适用范围见 3.5 节。原图第 6 节步骤 ② 有轻微字形重叠，属源文件问题，不影响判读"],
+    ["（本文档绘制）", "2080×约1200", "新增 5 张", "—", "图 6-1 裏押し 失控链条 / 图 7-1 カエリ 全周期 / 图 8-1 面直し / 图 9-1 SOP 流程 / 图 12-1 修形原则 —— 对应第 6、7、8、9、12 章，这五章在原始素材中没有任何配图"],
   ]));
-A(P("所有采用的配图均未做重绘或重新生成 —— 原图分辨率在 A4 幅面上对应约 170–230 DPI，已达到印刷可用水平。为弥补信息密度高、纸面小字的问题，各图的关键判读内容已全部转写为正文表格，文档在不依赖看图的情况下亦完整可用。", { color: SLATE }));
+A(P("采用的 10 张原图内容本身未做任何重绘或改动 —— 分解图是原图的无损裁切，按面板的真实分隔带切分，再按约 42 px/cm 定尺寸放大。补绘的 5 张说明图不改写原课程结论，只是把已有的文字结论画成图。", { color: SLATE }));
 
 A(H2("C.3 课程内容来源"));
 A(P("原课程在讨论中引用了以下日本刀具厂商与专业包丁店的公开资料："));
